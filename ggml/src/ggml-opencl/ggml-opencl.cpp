@@ -9417,6 +9417,35 @@ static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_r
         cl_int clGetDeviceIDsError = clGetDeviceIDs(p->id, CL_DEVICE_TYPE_ALL, NDEV, device_ids, &p->n_devices);
         if (clGetDeviceIDsError == CL_DEVICE_NOT_FOUND) {
             p->n_devices = 0;
+        } else if (clGetDeviceIDsError == CL_INVALID_DEVICE_TYPE) {
+            // Some embedded drivers (notably Adreno on Android) reject
+            // CL_DEVICE_TYPE_ALL with CL_INVALID_DEVICE_TYPE even though they
+            // happily enumerate every individual type. Fall back to asking for
+            // each type in turn, dropping duplicates that match more than one.
+            GGML_LOG_INFO("ggml_opencl: platform %u rejects CL_DEVICE_TYPE_ALL; enumerating per type\n", i);
+            static const cl_device_type types[] = {
+                CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_CPU, CL_DEVICE_TYPE_DEFAULT,
+            };
+            p->n_devices = 0;
+            for (cl_device_type type : types) {
+                cl_device_id typed[NDEV];
+                cl_uint n = 0;
+                if (clGetDeviceIDs(p->id, type, NDEV, typed, &n) != CL_SUCCESS) {
+                    continue;
+                }
+                for (cl_uint k = 0; k < n && p->n_devices < NDEV; k++) {
+                    bool seen = false;
+                    for (unsigned m = 0; m < p->n_devices; m++) {
+                        if (device_ids[m] == typed[k]) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        device_ids[p->n_devices++] = typed[k];
+                    }
+                }
+            }
         } else {
             CL_CHECK(clGetDeviceIDsError);
         }
