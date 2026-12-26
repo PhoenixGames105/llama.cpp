@@ -27,6 +27,7 @@
 // cache in f16 -- unlike the tile path, which converts all of K and V on every call and
 // costs 512 MiB per GPU at 262144 context.
 
+#include "common-context.cuh"
 #include "common.cuh"
 #include "fattn-common.cuh"   // FATTN_KQ_MAX_OFFSET
 #include "fattn-gemm.cuh"

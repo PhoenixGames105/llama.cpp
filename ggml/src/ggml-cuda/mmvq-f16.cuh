@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-context.cuh"
 #include "common.cuh"
 
 #define MMVQ_F16_MAX_COLS 16 // widest batch the fp16 path takes (several parallel sequences' verify)

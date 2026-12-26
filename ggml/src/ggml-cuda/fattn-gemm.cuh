@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-context.cuh"
 #include "common.cuh"
 
 // cuBLAS-GEMM flash attention for pre-Volta NVIDIA. On by default there; GGML_CUDA_FA_GEMM=0 disables.

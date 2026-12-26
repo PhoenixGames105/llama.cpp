@@ -1,6 +1,10 @@
 #include <unordered_map>
 #include "gated_delta_net.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
 
 // Columns handled per block. Each block re-reads the whole k and q vector for the token, so with
 // the original 4 warps a 128-wide state was read by 32 separate blocks. Widening the block cuts
@@ -464,4 +468,17 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+}
+
+// The fork kernel does not compute the rms-norm / gate prologue itself (see gated_delta_net.cuh):
+// fusion.cu asks before planning the prologue fusion and must get false here.
+bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
+    GGML_UNUSED_VARS(device, dst, cache);
+    return false;
+}
+
+void ggml_cuda_op_gated_delta_net_prologue(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        ggml_cuda_gated_delta_net_fused_cache cache, ggml_cuda_gated_delta_net_prologue pro) {
+    GGML_ABORT("gdn prologue fusion is not supported by this kernel");
 }

@@ -225,12 +225,13 @@ static __device__ __forceinline__ int fattn_q4p_pv_dim(const int dg, const int j
 template <int ncols1, int ncols2, bool OLD, bool KQ8 = false>
 __launch_bounds__(256, (fattn_q4p_cfg<ncols1*ncols2, OLD, KQ8>::MINB))
 static __global__ void flash_attn_ext_q4p(
-        const char * __restrict__ Q,
+        const float2 * __restrict__ Q,
         const char * __restrict__ K,
         const char * __restrict__ V,
-        const char * __restrict__ mask,
-        const char * __restrict__ sinks,
+        const half * __restrict__ mask,
+        const float * __restrict__ sinks,
         const int  * __restrict__ KV_max,
+        const int  * __restrict__ KV_rows,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
         const float scale,
@@ -240,12 +241,13 @@ static __global__ void flash_attn_ext_q4p(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias) {
     ggml_cuda_pdl_lc();
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     constexpr int D = FATTN_Q4P_D;
@@ -268,9 +270,9 @@ static __global__ void flash_attn_ext_q4p(
     const int gqa      = ne02/ne12;
     const int n_tok    = int(ne01.z);
 
-    const char * Kb = K + nb13*sequence + int64_t(nb12)*(head0/gqa);
-    const char * Vb = V + nb23*sequence + int64_t(nb22)*(head0/gqa);
-    const char * Mb = mask ? mask + nb33*(sequence % ne33) + int64_t(nb31)*ic0 : nullptr;
+    const char * Kb = K + s13*sequence + int64_t(s12)*(head0/gqa);
+    const char * Vb = V + s23*sequence + int64_t(s22)*(head0/gqa);
+    const half  * Mb = mask ? mask + s33*(sequence % ne33) + int64_t(s31)*ic0 : nullptr;
 
     __shared__ __align__(16) float Q_s[NSPLIT*RG*QREG];  // Q, then the output reduction
     __shared__ __align__(16) float P_s[C*PSTR];
@@ -294,7 +296,7 @@ static __global__ void flash_attn_ext_q4p(
         const int t = r / ncols2, g = r % ncols2;
         float q = 0.0f;
         if (rl < RQ && ic0 + t < n_tok) {
-            q = ((const float *) (Q + nb03*sequence + int64_t(nb02)*(head0 + g) + int64_t(nb01)*(ic0 + t)))[dim]*qscale;
+            q = ((const float *) (((const char *) Q) + sizeof(float2)*s03*sequence + int64_t(sizeof(float2)*s02)*(head0 + g) + int64_t(sizeof(float2)*s01)*(ic0 + t)))[dim]*qscale;
         }
         if constexpr (cfg::QPK) {
             ((half *) (Q_s + ((dim / DPS)*RG + rgi)*QREG + (dim % DPS)*(RQP/2)))[rl] = __float2half_rn(q);
@@ -423,7 +425,7 @@ static __global__ void flash_attn_ext_q4p(
 #pragma unroll
                 for (int t = 0; t < ncols1; ++t) {
                     mraw[pt][t] = Mb && pos < ne11 && ic0 + t < n_tok ?
-                        __ldg((const unsigned short *) (Mb + int64_t(nb31)*t) + pos) : 0;
+                        __ldg((const unsigned short *) (Mb + int64_t(s31)*t) + pos) : 0;
                 }
             }
         }
@@ -432,7 +434,7 @@ static __global__ void flash_attn_ext_q4p(
 #pragma unroll
         for (int pt = 0; pt < PT; ++pt) {
             const int pos = kc + qslot + NQP*pt;
-            const uint32_t * sp = (const uint32_t *) (Kb + int64_t(pos < ne11 ? pos : 0)*nb11 + qsplit*(KBB*BPS));
+            const uint32_t * sp = (const uint32_t *) (Kb + int64_t(pos < ne11 ? pos : 0)*s11 + qsplit*(KBB*BPS));
 #pragma unroll
             for (int j = 0; j < NW; ++j) {
                 un[pt][j] = __ldg(sp + j);
@@ -453,8 +455,8 @@ static __global__ void flash_attn_ext_q4p(
         // Start this chunk's V rows toward L2 now, so the PV phase does not wait on DRAM: one
         // prefetch per 128-byte line of the chunk's rows.
         if constexpr (cfg::PREFETCH) {
-            for (int off = tid*128; off < p_end*nb21; off += NT*128) {
-                fattn_q4p_prefetch_l2(Vb + int64_t(k0)*nb21 + off);
+            for (int off = tid*128; off < p_end*s21; off += NT*128) {
+                fattn_q4p_prefetch_l2(Vb + int64_t(k0)*s21 + off);
             }
         }
 
@@ -466,7 +468,7 @@ static __global__ void flash_attn_ext_q4p(
         for (int pt = 0; pt < PT; ++pt) {
             const int pos = k0 + qslot + NQP*pt;
             kvalid[pt] = pos < ne11;
-            segp[pt] = (const uint32_t *) (Kb + int64_t(kvalid[pt] ? pos : 0)*nb11 + qsplit*(KBB*BPS));
+            segp[pt] = (const uint32_t *) (Kb + int64_t(kvalid[pt] ? pos : 0)*s11 + qsplit*(KBB*BPS));
             if constexpr (cfg::KPF) {
 #pragma unroll
                 for (int j = 0; j < NW; ++j) {
@@ -766,7 +768,7 @@ static __global__ void flash_attn_ext_q4p(
                 } else if constexpr (MPRE) {
                     mv = __half2float(__ushort_as_half((unsigned short) mraw[pt][t]))*LOG2E;
                 } else if (Mb && ic0 + t < n_tok) {
-                    mv = __half2float(((const half *) (Mb + int64_t(nb31)*t))[pos])*LOG2E;
+                    mv = __half2float((Mb + int64_t(s31)*t)[pos])*LOG2E;
                 }
                 S[pt][rl] += mv;
                 lmax[rl] = fmaxf(lmax[rl], S[pt][rl]);
@@ -872,8 +874,8 @@ static __global__ void flash_attn_ext_q4p(
         if constexpr (cfg::PREFETCH) {
             const int kn = k0 + gridDim.y*C;
             const int pn = min(C, ne11 - kn);
-            for (int off = tid*128; off < pn*nb11; off += NT*128) {
-                fattn_q4p_prefetch_l2(Kb + int64_t(kn)*nb11 + off);
+            for (int off = tid*128; off < pn*s11; off += NT*128) {
+                fattn_q4p_prefetch_l2(Kb + int64_t(kn)*s11 + off);
             }
         }
 
@@ -919,7 +921,7 @@ static __global__ void flash_attn_ext_q4p(
         // ---- O += P V ----
         // V words are loaded one position ahead: at one block per SM there are too few warps to
         // hide an L2 round trip behind the FMAs of the others
-        const char * vrow0 = Vb + int64_t(k0 + min(pg, p_end - 1))*nb21;
+        const char * vrow0 = Vb + int64_t(k0 + min(pg, p_end - 1))*s21;
         uint32_t nd  = fattn_q4p_ld16(vrow0 + 18*pv_b);
         uint32_t nw0 = __ldg((const uint32_t *) (vrow0 + pv_oa));
         uint32_t nw1 = __ldg((const uint32_t *) (vrow0 + pv_oa + 4));
@@ -959,10 +961,10 @@ static __global__ void flash_attn_ext_q4p(
             uint32_t nd2, nw02, nw12;
             // row offsets within the chunk in 32 bits, advanced by one step and clamped to the last
             // row (the 64-bit row products cost ~20 instructions per position)
-            const char * vcd = Vb + int64_t(k0)*nb21 + 18*pv_b;
-            const char * vcw = Vb + int64_t(k0)*nb21 + pv_oa;
-            const int vstep = NPG*nb21, vlast = (p_end - 1)*nb21;
-            int vo = min(pg + NPG, p_end - 1)*nb21;
+            const char * vcd = Vb + int64_t(k0)*s21 + 18*pv_b;
+            const char * vcw = Vb + int64_t(k0)*s21 + pv_oa;
+            const int vstep = NPG*s21, vlast = (p_end - 1)*s21;
+            int vo = min(pg + NPG, p_end - 1)*s21;
             {
                 nd2  = fattn_q4p_ld16(vcd + vo);
                 nw02 = __ldg((const uint32_t *) (vcw + vo));
@@ -1051,7 +1053,7 @@ static __global__ void flash_attn_ext_q4p(
             const float    dv = __half2float(__ushort_as_half((unsigned short) nd));
             const uint32_t wv = __byte_perm(nw0, nw1, pv_sel);
             {
-                const char * vrow = Vb + int64_t(k0 + min(p + NPG, p_end - 1))*nb21;
+                const char * vrow = Vb + int64_t(k0 + min(p + NPG, p_end - 1))*s21;
                 nd  = fattn_q4p_ld16(vrow + 18*pv_b);
                 nw0 = __ldg((const uint32_t *) (vrow + pv_oa));
                 nw1 = __ldg((const uint32_t *) (vrow + pv_oa + 4));
@@ -1179,12 +1181,12 @@ static __global__ void flash_attn_ext_q4p(
                 make_float2(m_s[tid]*LN2, lsum);
         }
     }
-    GGML_UNUSED_VARS(sinks, KV_max, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne12, ne13,
-        ne31, ne32, nb32);
+    GGML_UNUSED_VARS(sinks, KV_max, KV_rows, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne12, ne13,
+        ne31, ne32, s32, bias);
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale, max_bias, m0, m1, n_head_log2,
-        logit_softcap, ne00, ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11, ne12, ne13, nb11, nb12, nb13,
-        nb21, nb22, nb23, ne31, ne32, ne33, nb31, nb32, nb33);
+    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale, max_bias, m0, m1, n_head_log2,
+        logit_softcap, ne00, ne01, ne02, ne03, s01, s02, s03, ne10, ne11, ne12, ne13, s11, s12, s13,
+        s21, s22, s23, ne31, ne32, ne33, s31, s32, s33, bias);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1245,15 +1247,15 @@ static bool q4p_old() {
 template <int ncols1, int ncols2 = 6>
 static void ggml_cuda_flash_attn_ext_q4p_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (dst->src[1]->type == GGML_TYPE_Q8_0) {
-        launch_fattn<FATTN_Q4P_D, ncols1, ncols2>(ctx, dst, flash_attn_ext_q4p<ncols1, ncols2, false, true>, 256/WARP_SIZE, 0,
+        launch_fattn<FATTN_Q4P_D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_ext_q4p<ncols1, ncols2, false, true>, 256/WARP_SIZE, 0,
             fattn_q4p_cfg<ncols1*ncols2, false, true>::C, false, false, false, false);
         return;
     }
     if (q4p_old()) {
-        launch_fattn<FATTN_Q4P_D, ncols1, ncols2>(ctx, dst, flash_attn_ext_q4p<ncols1, ncols2, true>, 256/WARP_SIZE, 0,
+        launch_fattn<FATTN_Q4P_D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_ext_q4p<ncols1, ncols2, true>, 256/WARP_SIZE, 0,
             fattn_q4p_cfg<ncols1*ncols2, true>::C, false, false, false, false);
     } else {
-        launch_fattn<FATTN_Q4P_D, ncols1, ncols2>(ctx, dst, flash_attn_ext_q4p<ncols1, ncols2, false>, 256/WARP_SIZE, 0,
+        launch_fattn<FATTN_Q4P_D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_ext_q4p<ncols1, ncols2, false>, 256/WARP_SIZE, 0,
             fattn_q4p_cfg<ncols1*ncols2, false>::C, false, false, false, false);
     }
 }

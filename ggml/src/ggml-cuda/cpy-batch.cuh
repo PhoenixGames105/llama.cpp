@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Consecutive CPY nodes with the same shape and strides, whose sources are views of one tensor and
 // whose destinations are views of another, run as one launch. The delta-net writes its conv-state

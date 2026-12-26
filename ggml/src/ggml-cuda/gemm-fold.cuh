@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-context.cuh"
 #include "common.cuh"
 
 // Prefill GEMM for Pascal: fp16 HFMA2 products with short fp16 chains folded into fp32 accumulators.

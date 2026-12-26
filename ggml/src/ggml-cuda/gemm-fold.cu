@@ -27,6 +27,8 @@
 
 #include "gemm-fold.cuh"
 #include "mmvq.cuh"
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
 
 #include <unordered_map>
 #include <vector>
